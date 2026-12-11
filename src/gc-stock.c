@@ -2164,6 +2164,36 @@ STATIC_INLINE int gc_in_image(const void *obj) JL_NOTSAFEPOINT
     return in_image;
 }
 
+// Whether `gc_mark_outrefs` would find nothing to trace in the object and only update the
+// metadata of its allocation
+FORCE_INLINE int gc_is_leaf(jl_taggedvalue_t *o) JL_NOTSAFEPOINT
+{
+    uintptr_t vtag = o->header & ~(uintptr_t)0xf;
+    if (vtag >= jl_max_tags << 4) {
+        jl_datatype_t *vt = (jl_datatype_t*)vtag;
+        // `gc_mark_outrefs` reports an invalid type
+        if (__unlikely(!jl_is_datatype(vt) || vt->smalltag))
+            return 0;
+        return vt->layout->npointers == 0 && vt->name != jl_genericmemory_typename;
+    }
+    return vtag == jl_string_tag << 4 || vtag >= jl_bitstags_first << 4;
+}
+
+// Finish marking a claimed object for which `gc_is_leaf` holds
+FORCE_INLINE void gc_setmark_leaf(jl_ptls_t ptls, jl_taggedvalue_t *o) JL_NOTSAFEPOINT
+{
+    uintptr_t vtag = o->header & ~(uintptr_t)0xf;
+    size_t dtsz;
+    if (vtag == jl_string_tag << 4)
+        dtsz = jl_string_len(jl_valueof(o)) + sizeof(size_t) + 1;
+    else
+        dtsz = jl_datatype_size(jl_to_typeof(vtag));
+    if (__likely(!o->bits.perm && !(GC_VERIFY_ENABLED && gc_verifying))) {
+        uint8_t bits = (gc_old(o->header) && !mark_reset_age) ? GC_OLD_MARKED : GC_MARKED;
+        gc_setmark(ptls, o, bits, dtsz);
+    }
+}
+
 // Enqueue an unmarked obj. last bit of `nptr` is set if `_obj` is young
 STATIC_INLINE void gc_try_claim_and_push(jl_gc_markqueue_t *mq, void *_obj,
                            uintptr_t *nptr) JL_NOTSAFEPOINT
@@ -2178,9 +2208,10 @@ STATIC_INLINE void gc_try_claim_and_push(jl_gc_markqueue_t *mq, void *_obj,
         gc_ptr_queue_push(mq, obj);
 }
 
-// `gc_try_claim_and_push` for the elements of an array, inlined in the loop that scans them
-FORCE_INLINE void gc_try_claim_and_push_inline(jl_gc_markqueue_t *mq, void *_obj,
-                                  uintptr_t *nptr) JL_NOTSAFEPOINT
+// `gc_try_claim_and_push` for the elements of an array: the thread that marks with `ptls`
+// finishes an object without references right away instead of queueing it
+FORCE_INLINE void gc_try_claim_and_mark(jl_ptls_t ptls, jl_gc_markqueue_t *mq, void *_obj,
+                           uintptr_t *nptr) JL_NOTSAFEPOINT
 {
     if (_obj == NULL || gc_in_image(_obj))
         return;
@@ -2188,7 +2219,11 @@ FORCE_INLINE void gc_try_claim_and_push_inline(jl_gc_markqueue_t *mq, void *_obj
     jl_taggedvalue_t *o = jl_astaggedvalue(obj);
     if (!gc_old(o->header))
         *nptr |= 1;
-    if (gc_try_setmark_tag(o, GC_MARKED))
+    if (!gc_try_setmark_tag(o, GC_MARKED))
+        return;
+    if (gc_is_leaf(o))
+        gc_setmark_leaf(ptls, o);
+    else
         gc_ptr_queue_push(mq, obj);
 }
 
@@ -2328,7 +2363,7 @@ STATIC_INLINE void gc_mark_objarray(jl_ptls_t ptls, jl_value_t *obj_parent, jl_v
             verify_parent2("obj array", obj_parent, obj_begin, "elem(%d)",
                         gc_slot_to_arrayidx(obj_parent, obj_begin));
             gc_assert_parent_validity(obj_parent, new_obj);
-            gc_try_claim_and_push_inline(mq, new_obj, &nptr);
+            gc_try_claim_and_mark(ptls, mq, new_obj, &nptr);
             gc_heap_snapshot_record_array_edge(obj_parent, slot);
         }
     }
@@ -2369,7 +2404,7 @@ STATIC_INLINE void gc_mark_memory8(jl_ptls_t ptls, jl_value_t *ary8_parent, jl_v
                 verify_parent2("array", ary8_parent, &new_obj, "elem(%d)",
                                gc_slot_to_arrayidx(ary8_parent, ary8_begin));
                 gc_assert_parent_validity(ary8_parent, new_obj);
-                gc_try_claim_and_push_inline(mq, new_obj, &nptr);
+                gc_try_claim_and_mark(ptls, mq, new_obj, &nptr);
                 gc_heap_snapshot_record_array_edge(ary8_parent, slot);
             }
         }
@@ -2411,7 +2446,7 @@ STATIC_INLINE void gc_mark_memory16(jl_ptls_t ptls, jl_value_t *ary16_parent, jl
                 verify_parent2("array", ary16_parent, &new_obj, "elem(%d)",
                                gc_slot_to_arrayidx(ary16_parent, ary16_begin));
                 gc_assert_parent_validity(ary16_parent, new_obj);
-                gc_try_claim_and_push_inline(mq, new_obj, &nptr);
+                gc_try_claim_and_mark(ptls, mq, new_obj, &nptr);
                 gc_heap_snapshot_record_array_edge(ary16_parent, slot);
             }
         }
