@@ -2178,6 +2178,20 @@ STATIC_INLINE void gc_try_claim_and_push(jl_gc_markqueue_t *mq, void *_obj,
         gc_ptr_queue_push(mq, obj);
 }
 
+// `gc_try_claim_and_push` for the elements of an array, inlined in the loop that scans them
+FORCE_INLINE void gc_try_claim_and_push_inline(jl_gc_markqueue_t *mq, void *_obj,
+                                  uintptr_t *nptr) JL_NOTSAFEPOINT
+{
+    if (_obj == NULL || gc_in_image(_obj))
+        return;
+    jl_value_t *obj = (jl_value_t *)jl_assume(_obj);
+    jl_taggedvalue_t *o = jl_astaggedvalue(obj);
+    if (!gc_old(o->header))
+        *nptr |= 1;
+    if (gc_try_setmark_tag(o, GC_MARKED))
+        gc_ptr_queue_push(mq, obj);
+}
+
 // Mark object with 8bit field descriptors
 STATIC_INLINE jl_value_t *gc_mark_obj8(jl_ptls_t ptls, char *obj8_parent, uint8_t *obj8_begin,
                          uint8_t *obj8_end, uintptr_t nptr) JL_NOTSAFEPOINT
@@ -2298,43 +2312,14 @@ STATIC_INLINE void gc_mark_objarray(jl_ptls_t ptls, jl_value_t *obj_parent, jl_v
     // Decide whether need to chunk objary
     assert(step > 0);
     (void)jl_assume(step > 0);
-    if ((nptr & 0x2) == 0x2) {
-        // pre-scan this object: most of this object should be old, so look for
-        // the first young object before starting this chunk
-        // (this also would be valid for young objects, but probably less beneficial)
-        for (; obj_begin < obj_end; obj_begin += step) {
-            jl_value_t **slot = obj_begin;
-            new_obj = *slot;
-            if (new_obj != NULL) {
-                verify_parent2("obj array", obj_parent, obj_begin, "elem(%d)",
-                               gc_slot_to_arrayidx(obj_parent, obj_begin));
-                if (!gc_in_image(new_obj)) {
-                    jl_taggedvalue_t *o = jl_astaggedvalue(new_obj);
-                    if (!gc_old(o->header))
-                        nptr |= 1;
-                    if (!gc_marked(o->header))
-                        break;
-                }
-                gc_heap_snapshot_record_array_edge(obj_parent, slot);
-            }
-        }
-    }
     size_t too_big = (obj_end - obj_begin) / GC_CHUNK_BATCH_SIZE > step; // use this order of operations to avoid idiv
     jl_value_t **scan_end = obj_end;
-    int pushed_chunk = 0;
+    uintptr_t nptr_queued = nptr;
     if (too_big) {
         scan_end = obj_begin + step * GC_CHUNK_BATCH_SIZE;
-        // case 1: array owner is young, so we won't need to scan through all its elements
-        // to know that we will never need to push it to the remset. it's fine
-        // to create a chunk with "incorrect" `nptr` and push it to the chunk-queue
-        // ASAP in order to expose as much parallelism as possible
-        // case 2: lowest two bits of `nptr` are already set to 0x3, so won't change after
-        // scanning the array elements
-        if ((nptr & 0x2) != 0x2 || (nptr & 0x3) == 0x3) {
-            jl_gc_chunk_t c = {GC_objary_chunk, obj_parent, scan_end, obj_end, NULL, NULL, step, nptr};
-            gc_chunkqueue_push(mq, &c);
-            pushed_chunk = 1;
-        }
+        // queue the rest right away so that other threads can scan it
+        jl_gc_chunk_t c = {GC_objary_chunk, obj_parent, scan_end, obj_end, NULL, NULL, step, nptr};
+        gc_chunkqueue_push(mq, &c);
     }
     for (; obj_begin < scan_end; obj_begin += step) {
         jl_value_t **slot = obj_begin;
@@ -2343,19 +2328,18 @@ STATIC_INLINE void gc_mark_objarray(jl_ptls_t ptls, jl_value_t *obj_parent, jl_v
             verify_parent2("obj array", obj_parent, obj_begin, "elem(%d)",
                         gc_slot_to_arrayidx(obj_parent, obj_begin));
             gc_assert_parent_validity(obj_parent, new_obj);
-            gc_try_claim_and_push(mq, new_obj, &nptr);
+            gc_try_claim_and_push_inline(mq, new_obj, &nptr);
             gc_heap_snapshot_record_array_edge(obj_parent, slot);
         }
     }
-    if (too_big) {
-        if (!pushed_chunk) {
-            jl_gc_chunk_t c = {GC_objary_chunk, obj_parent, scan_end, obj_end, NULL, NULL, step, nptr};
-            gc_chunkqueue_push(mq, &c);
-        }
-    }
-    else {
+    // The part that scans the end of the array puts an old parent that references a young
+    // object in the remset. A part that only found the first such object after it queued
+    // the rest has to do that itself, see `gc_remset_requeue`, without counting the
+    // pointers of the array again.
+    if (!too_big)
         gc_mark_push_remset(ptls, obj_parent, nptr);
-    }
+    else if ((nptr_queued & 0x1) == 0)
+        gc_mark_push_remset(ptls, obj_parent, nptr & 0x3);
 }
 
 // Mark array with 8bit field descriptors
@@ -2368,50 +2352,14 @@ STATIC_INLINE void gc_mark_memory8(jl_ptls_t ptls, jl_value_t *ary8_parent, jl_v
     assert(elsize > 0);
     (void)jl_assume(elsize > 0);
     // Decide whether need to chunk objary
-    if ((nptr & 0x2) == 0x2) {
-        // pre-scan this object: most of this object should be old, so look for
-        // the first young object before starting this chunk
-        // (this also would be valid for young objects, but probably less beneficial)
-        for (; ary8_begin < ary8_end; ary8_begin += elsize) {
-            int early_end = 0;
-            for (uint8_t *pindex = elem_begin; pindex < elem_end; pindex++) {
-                jl_value_t **slot = &ary8_begin[*pindex];
-                new_obj = *slot;
-                if (new_obj != NULL) {
-                    verify_parent2("array", ary8_parent, &new_obj, "elem(%d)",
-                                gc_slot_to_arrayidx(ary8_parent, ary8_begin));
-                    if (!gc_in_image(new_obj)) {
-                        jl_taggedvalue_t *o = jl_astaggedvalue(new_obj);
-                        if (!gc_old(o->header))
-                            nptr |= 1;
-                        if (!gc_marked(o->header)){
-                            early_end = 1;
-                            break;
-                        }
-                    }
-                    gc_heap_snapshot_record_array_edge(ary8_parent, slot);
-                }
-            }
-            if (early_end)
-                break;
-        }
-    }
     size_t too_big = (ary8_end - ary8_begin) / GC_CHUNK_BATCH_SIZE > elsize; // use this order of operations to avoid idiv
     jl_value_t **scan_end = ary8_end;
-    int pushed_chunk = 0;
+    uintptr_t nptr_queued = nptr;
     if (too_big) {
         scan_end = ary8_begin + elsize * GC_CHUNK_BATCH_SIZE;
-        // case 1: array owner is young, so we won't need to scan through all its elements
-        // to know that we will never need to push it to the remset. it's fine
-        // to create a chunk with "incorrect" `nptr` and push it to the chunk-queue
-        // ASAP in order to expose as much parallelism as possible
-        // case 2: lowest two bits of `nptr` are already set to 0x3, so won't change after
-        // scanning the array elements
-        if ((nptr & 0x2) != 0x2 || (nptr & 0x3) == 0x3) {
-            jl_gc_chunk_t c = {GC_ary8_chunk, ary8_parent, scan_end, ary8_end, elem_begin, elem_end, elsize, nptr};
-            gc_chunkqueue_push(mq, &c);
-            pushed_chunk = 1;
-        }
+        // queue the rest right away so that other threads can scan it
+        jl_gc_chunk_t c = {GC_ary8_chunk, ary8_parent, scan_end, ary8_end, elem_begin, elem_end, elsize, nptr};
+        gc_chunkqueue_push(mq, &c);
     }
     for (; ary8_begin < scan_end; ary8_begin += elsize) {
         for (uint8_t *pindex = elem_begin; pindex < elem_end; pindex++) {
@@ -2421,20 +2369,19 @@ STATIC_INLINE void gc_mark_memory8(jl_ptls_t ptls, jl_value_t *ary8_parent, jl_v
                 verify_parent2("array", ary8_parent, &new_obj, "elem(%d)",
                                gc_slot_to_arrayidx(ary8_parent, ary8_begin));
                 gc_assert_parent_validity(ary8_parent, new_obj);
-                gc_try_claim_and_push(mq, new_obj, &nptr);
+                gc_try_claim_and_push_inline(mq, new_obj, &nptr);
                 gc_heap_snapshot_record_array_edge(ary8_parent, slot);
             }
         }
     }
-    if (too_big) {
-        if (!pushed_chunk) {
-            jl_gc_chunk_t c = {GC_ary8_chunk, ary8_parent, scan_end, ary8_end, elem_begin, elem_end, elsize, nptr};
-            gc_chunkqueue_push(mq, &c);
-        }
-    }
-    else {
+    // The part that scans the end of the array puts an old parent that references a young
+    // object in the remset. A part that only found the first such object after it queued
+    // the rest has to do that itself, see `gc_remset_requeue`, without counting the
+    // pointers of the array again.
+    if (!too_big)
         gc_mark_push_remset(ptls, ary8_parent, nptr);
-    }
+    else if ((nptr_queued & 0x1) == 0)
+        gc_mark_push_remset(ptls, ary8_parent, nptr & 0x3);
 }
 
 // Mark array with 16bit field descriptors
@@ -2447,50 +2394,14 @@ STATIC_INLINE void gc_mark_memory16(jl_ptls_t ptls, jl_value_t *ary16_parent, jl
     assert(elsize > 0);
     (void)jl_assume(elsize > 0);
     // Decide whether need to chunk objary
-    if ((nptr & 0x2) == 0x2) {
-        // pre-scan this object: most of this object should be old, so look for
-        // the first young object before starting this chunk
-        // (this also would be valid for young objects, but probably less beneficial)
-        for (; ary16_begin < ary16_end; ary16_begin += elsize) {
-            int early_end = 0;
-            for (uint16_t *pindex = elem_begin; pindex < elem_end; pindex++) {
-                jl_value_t **slot = &ary16_begin[*pindex];
-                new_obj = *slot;
-                if (new_obj != NULL) {
-                    verify_parent2("array", ary16_parent, &new_obj, "elem(%d)",
-                                gc_slot_to_arrayidx(ary16_parent, ary16_begin));
-                    if (!gc_in_image(new_obj)) {
-                        jl_taggedvalue_t *o = jl_astaggedvalue(new_obj);
-                        if (!gc_old(o->header))
-                            nptr |= 1;
-                        if (!gc_marked(o->header)){
-                            early_end = 1;
-                            break;
-                        }
-                    }
-                    gc_heap_snapshot_record_array_edge(ary16_parent, slot);
-                }
-            }
-            if (early_end)
-                break;
-        }
-    }
     size_t too_big = (ary16_end - ary16_begin) / GC_CHUNK_BATCH_SIZE > elsize; // use this order of operations to avoid idiv
     jl_value_t **scan_end = ary16_end;
-    int pushed_chunk = 0;
+    uintptr_t nptr_queued = nptr;
     if (too_big) {
         scan_end = ary16_begin + elsize * GC_CHUNK_BATCH_SIZE;
-        // case 1: array owner is young, so we won't need to scan through all its elements
-        // to know that we will never need to push it to the remset. it's fine
-        // to create a chunk with "incorrect" `nptr` and push it to the chunk-queue
-        // ASAP in order to expose as much parallelism as possible
-        // case 2: lowest two bits of `nptr` are already set to 0x3, so won't change after
-        // scanning the array elements
-        if ((nptr & 0x2) != 0x2 || (nptr & 0x3) == 0x3) {
-            jl_gc_chunk_t c = {GC_ary16_chunk, ary16_parent, scan_end, ary16_end, elem_begin, elem_end, elsize, nptr};
-            gc_chunkqueue_push(mq, &c);
-            pushed_chunk = 1;
-        }
+        // queue the rest right away so that other threads can scan it
+        jl_gc_chunk_t c = {GC_ary16_chunk, ary16_parent, scan_end, ary16_end, elem_begin, elem_end, elsize, nptr};
+        gc_chunkqueue_push(mq, &c);
     }
     for (; ary16_begin < scan_end; ary16_begin += elsize) {
         for (uint16_t *pindex = elem_begin; pindex < elem_end; pindex++) {
@@ -2500,20 +2411,19 @@ STATIC_INLINE void gc_mark_memory16(jl_ptls_t ptls, jl_value_t *ary16_parent, jl
                 verify_parent2("array", ary16_parent, &new_obj, "elem(%d)",
                                gc_slot_to_arrayidx(ary16_parent, ary16_begin));
                 gc_assert_parent_validity(ary16_parent, new_obj);
-                gc_try_claim_and_push(mq, new_obj, &nptr);
+                gc_try_claim_and_push_inline(mq, new_obj, &nptr);
                 gc_heap_snapshot_record_array_edge(ary16_parent, slot);
             }
         }
     }
-    if (too_big) {
-        if (!pushed_chunk) {
-            jl_gc_chunk_t c = {GC_ary16_chunk, ary16_parent, scan_end, ary16_end, elem_begin, elem_end, elsize, nptr};
-            gc_chunkqueue_push(mq, &c);
-        }
-    }
-    else {
+    // The part that scans the end of the array puts an old parent that references a young
+    // object in the remset. A part that only found the first such object after it queued
+    // the rest has to do that itself, see `gc_remset_requeue`, without counting the
+    // pointers of the array again.
+    if (!too_big)
         gc_mark_push_remset(ptls, ary16_parent, nptr);
-    }
+    else if ((nptr_queued & 0x1) == 0)
+        gc_mark_push_remset(ptls, ary16_parent, nptr & 0x3);
 }
 
 // Mark gc frame
@@ -3396,6 +3306,23 @@ static void gc_queue_remset(jl_gc_markqueue_t *mq, jl_ptls_t ptls2) JL_NOTSAFEPO
     ptls2->gc_tls.heap.remset_nptr = 0;
 }
 
+// Put the remembered objects back in the queued state, so that the write barrier does not
+// trigger on them again. Marking can put an array that it scanned in several parts in the
+// remsets more than once: an entry for an object that is queued already is dropped.
+static void gc_remset_requeue(arraylist_t *remset) JL_NOTSAFEPOINT
+{
+    size_t n = 0;
+    for (size_t i = 0; i < remset->len; i++) {
+        void *ptr = remset->items[i];
+        jl_taggedvalue_t *o = jl_astaggedvalue(ptr);
+        if (o->bits.gc == GC_MARKED)
+            continue;
+        o->bits.gc = GC_MARKED;
+        remset->items[n++] = ptr;
+    }
+    remset->len = n;
+}
+
 static void gc_queue_image_remset(jl_gc_markqueue_t *mq) JL_NOTSAFEPOINT
 {
     size_t len = image_remset.len;
@@ -4029,10 +3956,7 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
         if (ptls2 == NULL)
             continue;
         if (!sweep_full) {
-            for (int i = 0; i < ptls2->gc_tls.heap.remset.len; i++) {
-                void *ptr = ptls2->gc_tls.heap.remset.items[i];
-                jl_astaggedvalue(ptr)->bits.gc = GC_MARKED;
-            }
+            gc_remset_requeue(&ptls2->gc_tls.heap.remset);
         }
         else {
             ptls2->gc_tls.heap.remset.len = 0;
