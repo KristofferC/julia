@@ -17,9 +17,11 @@
 #include <winternl.h>
 uv_mutex_t jl_in_stackwalk;
 uv_mutex_t jl_dll_notify_lock;
-#define jl_unw_get(context) (RtlCaptureContext(context), 0)
-#elif defined(JL_USE_FRAMEHOP)
+#endif
+#if defined(JL_USE_FRAMEHOP)
 #define jl_unw_get(context) (fh_capture_context(context), 0)
+#elif defined(_OS_WINDOWS_)
+#define jl_unw_get(context) (RtlCaptureContext(context), 0)
 #elif !defined(JL_DISABLE_LIBUNWIND)
 #define jl_unw_get(context) unw_getcontext(context)
 #else
@@ -109,8 +111,8 @@ static int jl_unw_stepn(bt_cursor_t *cursor, jl_bt_element_t *bt_data, size_t *b
         return 0;
 #endif
 // Windows guards RtlVirtualUnwind in jl_unw_step so recovery cannot bypass
-// cleanup of locks acquired during function-table lookup.
-#if !defined(_OS_WINDOWS_)
+// cleanup of locks acquired during function-table lookup. framehop takes no locks.
+#if !defined(_OS_WINDOWS_) || defined(JL_USE_FRAMEHOP)
     jl_jmp_buf *old_buf = jl_get_safe_restore();
     jl_jmp_buf buf;
     jl_set_safe_restore(&buf);
@@ -205,7 +207,7 @@ static int jl_unw_stepn(bt_cursor_t *cursor, jl_bt_element_t *bt_data, size_t *b
         // NOTE: if we have some pgcstack entries remaining (because the
         // unwinder failed and returned !have_more_frames early), we could
         // consider still appending those frames here
-#if !defined(_OS_WINDOWS_)
+#if !defined(_OS_WINDOWS_) || defined(JL_USE_FRAMEHOP)
     }
     else {
         // The unwinding fails likely because a invalid memory read.
@@ -215,7 +217,8 @@ static int jl_unw_stepn(bt_cursor_t *cursor, jl_bt_element_t *bt_data, size_t *b
         if (n > 0) n -= 1;
     }
     jl_set_safe_restore(old_buf);
-#else
+#endif
+#if defined(_OS_WINDOWS_)
     jl_unlock_profile();
 #endif
     *bt_size = n;
@@ -500,6 +503,7 @@ static __thread _Atomic(int) *abort_profile_ptr = NULL;
 #ifdef _CPU_X86_64_
 static __thread UNWIND_HISTORY_TABLE HistoryTable;
 
+#if !defined(JL_USE_FRAMEHOP)
 static PVOID CALLBACK JuliaFunctionTableAccess64(
         _In_  HANDLE hProcess,
         _In_  DWORD64 AddrBase)
@@ -526,6 +530,7 @@ static DWORD64 WINAPI JuliaGetModuleBase64(
     uv_mutex_unlock(&jl_in_stackwalk);
     return fbase;
 }
+#endif
 #else
 static __thread struct {
     DWORD64 dwAddr;
@@ -800,6 +805,7 @@ static BOOL jl_stackwalk_x86(bt_cursor_t *cursor, int force_frameptr) JL_NOTSAFE
 }
 #endif
 
+#if !defined(JL_USE_FRAMEHOP)
 static int jl_unw_init(bt_cursor_t *cursor, bt_context_t *Context, int from_signal_handler)
 {
     int result;
@@ -930,8 +936,11 @@ static int jl_unw_step(bt_cursor_t *cursor, int from_signal_handler, uintptr_t *
     return cursor->Rip != 0;
 #endif
 }
+#endif // !JL_USE_FRAMEHOP
 
-#elif defined(JL_USE_FRAMEHOP)
+#endif // _OS_WINDOWS_
+
+#if defined(JL_USE_FRAMEHOP)
 // stacktrace using framehop
 
 // For walks that cannot allocate: in a signal handler, or of a suspended thread.
@@ -973,6 +982,9 @@ static int jl_unw_step(bt_cursor_t *cursor, int from_signal_handler, uintptr_t *
     *sp = (uintptr_t)s;
     return r > 0;
 }
+
+#elif defined(_OS_WINDOWS_)
+// stacktrace using the Windows unwinder, above
 
 #elif !defined(JL_DISABLE_LIBUNWIND)
 // stacktrace using libunwind

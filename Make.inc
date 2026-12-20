@@ -1327,7 +1327,7 @@ endif
 USE_FRAMEHOP ?= 0
 FRAMEHOPUNWIND :=
 ifeq ($(USE_FRAMEHOP), 1)
-ifeq ($(filter $(OS)-$(ARCH),Linux-x86_64 Linux-aarch64 FreeBSD-x86_64 Darwin-x86_64 Darwin-aarch64),)
+ifeq ($(filter $(OS)-$(ARCH),Linux-x86_64 Linux-aarch64 FreeBSD-x86_64 Darwin-x86_64 Darwin-aarch64 WINNT-x86_64),)
 $(error USE_FRAMEHOP=1 is not supported on $(OS)-$(ARCH))
 endif
 ifneq ($(DISABLE_LIBUNWIND), 0)
@@ -2160,7 +2160,12 @@ ifeq (${USE_THIRD_PARTY_GC},mmtk)
 JL_RUNTIME_LIBS-0 += libmmtk_julia
 endif
 ifeq ($(USE_FRAMEHOP),1)
+ifeq ($(OS),WINNT)
+# cargo names the DLL without the `lib` prefix
+JL_RUNTIME_LIBS-0 += framehopunwind
+else
 JL_RUNTIME_LIBS-0 += libframehopunwind
+endif
 endif
 JL_RUNTIME_LIBS = $(JL_RUNTIME_LIBS-0) $(JL_RUNTIME_LIBS-1)
 

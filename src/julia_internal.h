@@ -2059,7 +2059,13 @@ JL_DLLEXPORT EXCEPTION_DISPOSITION NTAPI __julia_personality(
         PEXCEPTION_RECORD ExceptionRecord, void *EstablisherFrame, PCONTEXT ContextRecord, void *DispatcherContext);
 extern HANDLE hMainThread;
 typedef CONTEXT bt_context_t;
-#if defined(_CPU_X86_64_)
+#if defined(JL_USE_FRAMEHOP)
+#pragma GCC visibility push(default)
+#  include "framehopunwind.h"
+#pragma GCC visibility pop
+typedef fh_cursor bt_cursor_t;
+void jl_unw_init_framehop(void) JL_NOTSAFEPOINT;
+#elif defined(_CPU_X86_64_)
 typedef CONTEXT bt_cursor_t;
 #else
 typedef struct {
