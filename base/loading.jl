@@ -1337,9 +1337,16 @@ struct ManifestDepsIndex
     by_extension::Dict{String, Vector{Int}} # the entries with this extension, in order
 end
 
+# Not a tuple: the type of `(deps, index)` depends on whether there is an index, so storing
+# one would be a dynamic call of a `setindex!` that is not in the system image.
+struct CachedManifestDepsIndex
+    deps::Dict{String, Any} # the manifest deps that were indexed
+    index::Union{Nothing, ManifestDepsIndex}
+end
+
 # By manifest file; the index is kept as long as the parsed manifest is (`TOML_CACHE`).
 # Protected by `require_lock`.
-const MANIFEST_DEPS_INDEX = Dict{String, Tuple{Dict{String, Any}, Union{Nothing, ManifestDepsIndex}}}()
+const MANIFEST_DEPS_INDEX = Dict{String, CachedManifestDepsIndex}()
 
 # The index of the manifest deps `d`, or `nothing` if some entry would make the scan in
 # `explicit_manifest_deps_get` throw (a malformed manifest): then that scan has to run, so
@@ -1347,9 +1354,9 @@ const MANIFEST_DEPS_INDEX = Dict{String, Tuple{Dict{String, Any}, Union{Nothing,
 function manifest_deps_index(manifest_file::String, d::Dict{String, Any})
     @lock require_lock begin
         cached = get(MANIFEST_DEPS_INDEX, manifest_file, nothing)
-        cached !== nothing && cached[1] === d && return cached[2]
+        cached !== nothing && cached.deps === d && return cached.index
         index = build_manifest_deps_index(d)
-        MANIFEST_DEPS_INDEX[manifest_file] = (d, index)
+        MANIFEST_DEPS_INDEX[manifest_file] = CachedManifestDepsIndex(d, index)
         return index
     end
 end
